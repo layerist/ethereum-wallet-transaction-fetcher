@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Reliable Async Etherscan BFS Crawler v19
+Reliable Async Etherscan BFS Crawler v20
 
 Key improvements over v17:
 - Validates transaction hashes and required numeric fields instead of silently coercing corrupt data.
@@ -29,6 +29,13 @@ Additional reliability improvements in v19:
 - Detects unexpected worker failures and reports interrupted runs as incomplete.
 - Validates finite delay settings and HTTP Retry-After values.
 
+Additional reliability improvements in v20:
+- Coordinates exclusive access to both the state database and output file.
+- Prevents writer failures during shutdown from deadlocking the crawler.
+- Enforces request rate limits at dispatch and shares server Retry-After cooldowns.
+- Batches frontier updates, detects stable pagination cycles and bounds combined fetches.
+- Refuses unbound existing output; preserves the durable schema and record IDs.
+
 Required environment variables:
   ETHERSCAN_API_KEY=...
   START_ADDRESS=0x...
@@ -52,6 +59,10 @@ Safety limits (0 = unlimited):
   MAX_PAGES_PER_ADDRESS=0
   MAX_TXS_PER_ADDRESS=0
   MAX_FRONTIER_ADDRESSES=0
+
+Resume notes: use the matching state/output pair with existing semantic metadata. Persistent .crawler.lock files
+are intentional; do not delete them while a crawler may be running. Increasing
+CRAWL_DEPTH extends existing work; reducing it requires a reset for a smaller crawl.
 """
 
 from __future__ import annotations
@@ -67,11 +78,13 @@ import re
 import signal
 import sqlite3
 import time
-from dataclasses import asdict, dataclass, field
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass, field, replace
 from email.utils import parsedate_to_datetime
 from datetime import timezone
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
+from urllib.parse import urlsplit
 
 import aiofiles
 import aiohttp
@@ -113,45 +126,45 @@ def env_float(name: str, default: float) -> float:
 
 @dataclass(frozen=True, slots=True)
 class Config:
-    api_key: str = os.getenv("ETHERSCAN_API_KEY", "").strip()
-    base_url: str = os.getenv("ETHERSCAN_BASE_URL", DEFAULT_BASE_URL).strip()
-    chain_id: str = os.getenv("ETHERSCAN_CHAIN_ID", "1").strip()
-    start_address: str = os.getenv("START_ADDRESS", "").strip()
+    api_key: str = field(default_factory=lambda: os.getenv("ETHERSCAN_API_KEY", "").strip(), repr=False)
+    base_url: str = field(default_factory=lambda: os.getenv("ETHERSCAN_BASE_URL", DEFAULT_BASE_URL).strip())
+    chain_id: str = field(default_factory=lambda: os.getenv("ETHERSCAN_CHAIN_ID", "1").strip())
+    start_address: str = field(default_factory=lambda: os.getenv("START_ADDRESS", "").strip())
 
-    depth: int = env_int("CRAWL_DEPTH", 2)
-    workers: int = env_int("CRAWL_WORKERS", 8)
-    concurrent_requests: int = env_int("CRAWL_CONCURRENT_REQUESTS", 8)
-    writer_queue_size: int = env_int("WRITER_QUEUE_SIZE", 2_000)
+    depth: int = field(default_factory=lambda: env_int("CRAWL_DEPTH", 2))
+    workers: int = field(default_factory=lambda: env_int("CRAWL_WORKERS", 8))
+    concurrent_requests: int = field(default_factory=lambda: env_int("CRAWL_CONCURRENT_REQUESTS", 8))
+    writer_queue_size: int = field(default_factory=lambda: env_int("WRITER_QUEUE_SIZE", 2_000))
 
-    rate_limit_per_sec: float = env_float("ETHERSCAN_RATE_LIMIT_PER_SEC", 2.8)
-    burst_size: int = env_int("ETHERSCAN_BURST_SIZE", 3)
+    rate_limit_per_sec: float = field(default_factory=lambda: env_float("ETHERSCAN_RATE_LIMIT_PER_SEC", 2.8))
+    burst_size: int = field(default_factory=lambda: env_int("ETHERSCAN_BURST_SIZE", 3))
 
-    request_timeout_sec: float = env_float("ETHERSCAN_REQUEST_TIMEOUT", 30.0)
-    connect_timeout_sec: float = env_float("ETHERSCAN_CONNECT_TIMEOUT", 10.0)
-    sock_read_timeout_sec: float = env_float("ETHERSCAN_SOCK_READ_TIMEOUT", 30.0)
-    max_request_retries: int = env_int("ETHERSCAN_MAX_RETRIES", 8)
-    max_address_retries: int = env_int("ADDRESS_MAX_RETRIES", 3)
-    retry_base_sec: float = env_float("RETRY_BASE_SEC", 0.8)
-    retry_cap_sec: float = env_float("RETRY_CAP_SEC", 30.0)
-    max_retry_after_sec: float = env_float("MAX_RETRY_AFTER_SEC", 120.0)
+    request_timeout_sec: float = field(default_factory=lambda: env_float("ETHERSCAN_REQUEST_TIMEOUT", 30.0))
+    connect_timeout_sec: float = field(default_factory=lambda: env_float("ETHERSCAN_CONNECT_TIMEOUT", 10.0))
+    sock_read_timeout_sec: float = field(default_factory=lambda: env_float("ETHERSCAN_SOCK_READ_TIMEOUT", 30.0))
+    max_request_retries: int = field(default_factory=lambda: env_int("ETHERSCAN_MAX_RETRIES", 8))
+    max_address_retries: int = field(default_factory=lambda: env_int("ADDRESS_MAX_RETRIES", 3))
+    retry_base_sec: float = field(default_factory=lambda: env_float("RETRY_BASE_SEC", 0.8))
+    retry_cap_sec: float = field(default_factory=lambda: env_float("RETRY_CAP_SEC", 30.0))
+    max_retry_after_sec: float = field(default_factory=lambda: env_float("MAX_RETRY_AFTER_SEC", 120.0))
 
-    startblock: int = env_int("ETHERSCAN_STARTBLOCK", 0)
-    endblock: int = env_int("ETHERSCAN_ENDBLOCK", 99_999_999)
+    startblock: int = field(default_factory=lambda: env_int("ETHERSCAN_STARTBLOCK", 0))
+    endblock: int = field(default_factory=lambda: env_int("ETHERSCAN_ENDBLOCK", 99_999_999))
     # Since 2026-07-01 Etherscan Free tier caps affected account endpoints at 1,000.
-    page_size: int = env_int("ETHERSCAN_PAGE_SIZE", 1_000)
-    max_pages_per_address: int = env_int("MAX_PAGES_PER_ADDRESS", 0)
-    max_txs_per_address: int = env_int("MAX_TXS_PER_ADDRESS", 0)
-    max_frontier_addresses: int = env_int("MAX_FRONTIER_ADDRESSES", 0)
+    page_size: int = field(default_factory=lambda: env_int("ETHERSCAN_PAGE_SIZE", 1_000))
+    max_pages_per_address: int = field(default_factory=lambda: env_int("MAX_PAGES_PER_ADDRESS", 0))
+    max_txs_per_address: int = field(default_factory=lambda: env_int("MAX_TXS_PER_ADDRESS", 0))
+    max_frontier_addresses: int = field(default_factory=lambda: env_int("MAX_FRONTIER_ADDRESSES", 0))
 
-    output_file: Path = Path(os.getenv("OUTPUT_FILE", "transactions.ndjson").strip())
-    state_db: Path = Path(os.getenv("STATE_DB", "transactions.state.sqlite3").strip())
-    fsync_writes: bool = env_bool("FSYNC_WRITES", False)
-    sqlite_synchronous: str = os.getenv("SQLITE_SYNCHRONOUS", "NORMAL").strip().upper()
+    output_file: Path = field(default_factory=lambda: Path(os.getenv("OUTPUT_FILE", "transactions.ndjson").strip()))
+    state_db: Path = field(default_factory=lambda: Path(os.getenv("STATE_DB", "transactions.state.sqlite3").strip()))
+    fsync_writes: bool = field(default_factory=lambda: env_bool("FSYNC_WRITES", False))
+    sqlite_synchronous: str = field(default_factory=lambda: os.getenv("SQLITE_SYNCHRONOUS", "NORMAL").strip().upper())
 
-    include_internal_txs: bool = env_bool("INCLUDE_INTERNAL_TXS", False)
-    skip_self_transfers: bool = env_bool("SKIP_SELF_TRANSFERS", False)
-    reset_state: bool = env_bool("RESET_STATE", False)
-    log_every_sec: float = env_float("LOG_EVERY_SEC", 5.0)
+    include_internal_txs: bool = field(default_factory=lambda: env_bool("INCLUDE_INTERNAL_TXS", False))
+    skip_self_transfers: bool = field(default_factory=lambda: env_bool("SKIP_SELF_TRANSFERS", False))
+    reset_state: bool = field(default_factory=lambda: env_bool("RESET_STATE", False))
+    log_every_sec: float = field(default_factory=lambda: env_float("LOG_EVERY_SEC", 5.0))
 
     def validate(self) -> None:
         errors: list[str] = []
@@ -159,7 +172,9 @@ class Config:
             errors.append("ETHERSCAN_API_KEY is missing")
         if not self.start_address:
             errors.append("START_ADDRESS is missing")
-        if not self.chain_id.isdigit() or int(self.chain_id) <= 0:
+        elif not normalize_address(self.start_address):
+            errors.append("START_ADDRESS is not a valid EVM address")
+        if not self.chain_id.isascii() or (parse_nonnegative_int(self.chain_id) or 0) <= 0:
             errors.append("ETHERSCAN_CHAIN_ID must be a positive integer")
         if self.depth < 1:
             errors.append("CRAWL_DEPTH must be >= 1")
@@ -182,8 +197,14 @@ class Config:
             errors.append("WRITER_QUEUE_SIZE must be >= 1")
         if not math.isfinite(self.log_every_sec) or self.log_every_sec <= 0:
             errors.append("LOG_EVERY_SEC must be positive")
-        if not self.base_url.startswith(("https://", "http://")):
-            errors.append("ETHERSCAN_BASE_URL must be an HTTP(S) URL")
+        try:
+            url = urlsplit(self.base_url)
+            if (url.scheme not in {"http", "https"} or not url.hostname
+                    or url.username is not None or url.password is not None
+                    or url.fragment or url.port == 0):
+                raise ValueError
+        except ValueError:
+            errors.append("ETHERSCAN_BASE_URL must be a valid HTTP(S) URL without credentials or fragment")
         if not (1 <= self.page_size <= 10_000):
             errors.append("ETHERSCAN_PAGE_SIZE must be between 1 and 10000")
         if self.startblock < 0 or self.endblock < self.startblock:
@@ -196,17 +217,28 @@ class Config:
             errors.append("SQLITE_SYNCHRONOUS must be OFF, NORMAL, FULL, or EXTRA")
 
         try:
-            output = self.output_file.resolve()
-            db = self.state_db.resolve()
-            forbidden = {
-                db,
-                Path(str(db) + "-wal"),
-                Path(str(db) + "-shm"),
-            }
-            if output in forbidden:
-                errors.append("OUTPUT_FILE collides with STATE_DB or its WAL/SHM files")
-        except OSError:
-            pass
+            paths = [self.output_file, self.state_db,
+                     *state_sidecars(self.state_db),
+                     lock_path(self.output_file), lock_path(self.state_db)]
+            resolved = [path.resolve() for path in paths]
+            if len(set(resolved)) != len(resolved):
+                errors.append("OUTPUT_FILE, STATE_DB, and their sidecars must not collide")
+            identities = set()
+            for path in paths:
+                if path.is_symlink() and path not in {self.output_file, self.state_db}:
+                    errors.append(f"Symlink sidecars are not supported: {path}")
+                if path.exists():
+                    stat = path.stat()
+                    if not path.is_file():
+                        errors.append(f"Expected a regular file: {path}")
+                    identity = (stat.st_dev, stat.st_ino)
+                    if stat.st_ino and identity in identities:
+                        errors.append(f"File paths alias the same underlying file: {path}")
+                    identities.add(identity)
+                    if stat.st_nlink > 1:
+                        errors.append(f"Hard-linked crawl files are not supported: {path}")
+        except (OSError, RuntimeError) as exc:
+            errors.append(f"Cannot validate file paths: {exc}")
 
         if errors:
             raise RuntimeError("Invalid configuration:\n- " + "\n- ".join(errors))
@@ -392,20 +424,26 @@ def is_no_transactions(data: dict[str, Any]) -> bool:
     if status == "0":
         # A NOTOK response with an empty list is still an API error unless it
         # explicitly reports no transactions; otherwise rows could be lost.
-        return "no transactions found" in {message, result_text}
-    return result == []
+        return ("no transactions found" in {message, result_text}
+                and (result == [] or (isinstance(result, str) and result_text in {"", "no transactions found"})))
+    return status == "1" and result == []
 
 
-def api_error_text(data: dict[str, Any]) -> str:
+def api_error_text(data: dict[str, Any], *, redact: bool = True) -> str:
     parts = (
         str(data.get("message", "")).strip(),
         str(data.get("result", "")).strip(),
     )
-    return " | ".join(part for part in parts if part)
+    message = " | ".join(part for part in parts if part)
+    return redact_secret(message) if redact else message
+
+
+def redact_secret(text: str) -> str:
+    return text.replace(CFG.api_key, "[REDACTED]") if CFG.api_key else text
 
 
 def classify_api_error(data: dict[str, Any]) -> str:
-    text = api_error_text(data).lower()
+    text = api_error_text(data, redact=False).lower()
     if any(token in text for token in (
         "rate limit", "max rate limit", "too many requests", "temporarily unavailable",
         "timeout", "server busy", "try again", "query timeout",
@@ -460,6 +498,11 @@ class TokenBucket:
         self.tokens = float(capacity)
         self.updated = time.monotonic()
         self.lock = asyncio.Lock()
+        self.paused_until = 0.0
+
+    def defer(self, delay: float) -> None:
+        # Called from the same event loop; no await between read and update.
+        self.paused_until = max(self.paused_until, time.monotonic() + delay)
 
     async def acquire(self, stop_event: asyncio.Event) -> bool:
         while not stop_event.is_set():
@@ -470,10 +513,12 @@ class TokenBucket:
                     self.tokens + (now - self.updated) * self.rate,
                 )
                 self.updated = now
-                if self.tokens >= 1.0:
+                if stop_event.is_set():
+                    return False
+                if now >= self.paused_until and self.tokens >= 1.0:
                     self.tokens -= 1.0
                     return True
-                delay = (1.0 - self.tokens) / self.rate
+                delay = max(self.paused_until - now, (1.0 - self.tokens) / self.rate)
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=delay)
             except asyncio.TimeoutError:
@@ -491,49 +536,61 @@ class StateStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.stats = stats
         self.conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute(f"PRAGMA synchronous={CFG.sqlite_synchronous}")
-        self.conn.execute("PRAGMA busy_timeout=30000")
-        self.conn.execute("PRAGMA foreign_keys=ON")
-        self.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS metadata (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
+        try:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute(f"PRAGMA synchronous={CFG.sqlite_synchronous}")
+            self.conn.execute("PRAGMA busy_timeout=30000")
+            self.conn.execute("PRAGMA foreign_keys=ON")
+            self.conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
 
-            CREATE TABLE IF NOT EXISTS addresses (
-                address TEXT PRIMARY KEY,
-                depth INTEGER NOT NULL CHECK(depth >= 1),
-                status TEXT NOT NULL CHECK(status IN ('queued','in_progress','done','failed')),
-                attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
-                last_error TEXT NOT NULL DEFAULT '',
-                updated_at INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_addresses_status_depth
-                ON addresses(status, depth DESC);
+                CREATE TABLE IF NOT EXISTS addresses (
+                    address TEXT PRIMARY KEY,
+                    depth INTEGER NOT NULL CHECK(depth >= 1),
+                    status TEXT NOT NULL CHECK(status IN ('queued','in_progress','done','failed')),
+                    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+                    last_error TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_addresses_status_depth
+                    ON addresses(status, depth DESC);
 
-            CREATE TABLE IF NOT EXISTS transaction_ids (
-                record_id TEXT PRIMARY KEY,
-                created_at INTEGER NOT NULL
-            );
-            """
-        )
+                CREATE TABLE IF NOT EXISTS transaction_ids (
+                    record_id TEXT PRIMARY KEY,
+                    created_at INTEGER NOT NULL
+                );
+                """
+            )
+        except BaseException:
+            self.conn.close()
+            raise
 
     def close(self) -> None:
         self.conn.close()
 
     def reset(self) -> None:
         self.conn.executescript(
-            "DELETE FROM addresses; DELETE FROM transaction_ids; DELETE FROM metadata;"
+            "BEGIN IMMEDIATE; DELETE FROM addresses; DELETE FROM transaction_ids; "
+            "DELETE FROM metadata; COMMIT;"
         )
 
-    def bind_semantics(self, semantics: dict[str, Any]) -> None:
+    def bind_semantics(self, semantics: dict[str, Any], *, output_nonempty: bool = False) -> None:
         encoded = {key: json.dumps(value, sort_keys=True) for key, value in semantics.items()}
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             existing = dict(self.conn.execute("SELECT key, value FROM metadata").fetchall())
             if not existing:
+                if output_nonempty or self.frontier_count() or self.conn.execute(
+                    "SELECT 1 FROM transaction_ids LIMIT 1"
+                ).fetchone():
+                    raise RuntimeError(
+                        "Existing crawl data has no semantic metadata. Restore the matching "
+                        "state/output pair or use RESET_STATE=true."
+                    )
                 self.conn.executemany(
                     "INSERT INTO metadata(key, value) VALUES (?, ?)",
                     encoded.items(),
@@ -570,53 +627,50 @@ class StateStore:
         return int(row[0]) if row else 0
 
     def enqueue(self, address: str, depth: int) -> bool:
-        """Insert/upgrade an address. Return True iff an in-memory wake-up is needed."""
+        return bool(self.enqueue_many((address,), depth))
+
+    def enqueue_many(self, addresses: Iterable[str], depth: int) -> list[WorkItem]:
+        """Atomically insert/upgrade a batch and return needed queue wake-ups."""
         now = int(time.time())
+        wakeups: list[WorkItem] = []
+        inserted = upgraded = 0
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            row = self.conn.execute(
-                "SELECT depth, status FROM addresses WHERE address=?", (address,)
-            ).fetchone()
-            should_queue = False
-
-            if row is None:
-                if CFG.max_frontier_addresses:
-                    count_row = self.conn.execute("SELECT COUNT(*) FROM addresses").fetchone()
-                    count = int(count_row[0]) if count_row else 0
-                    if count >= CFG.max_frontier_addresses:
+            count = self.frontier_count() if CFG.max_frontier_addresses else 0
+            for address in addresses:
+                row = self.conn.execute(
+                    "SELECT depth, status FROM addresses WHERE address=?", (address,)
+                ).fetchone()
+                if row is None:
+                    if CFG.max_frontier_addresses and count >= CFG.max_frontier_addresses:
                         raise FrontierLimitError(
                             f"MAX_FRONTIER_ADDRESSES={CFG.max_frontier_addresses} reached"
                         )
-                self.conn.execute(
-                    """
-                    INSERT INTO addresses(address, depth, status, attempts, last_error, updated_at)
-                    VALUES (?, ?, 'queued', 0, '', ?)
-                    """,
-                    (address, depth, now),
-                )
-                self.stats.frontier_inserted += 1
-                should_queue = True
-            else:
-                old_depth, status = int(row[0]), str(row[1])
-                if depth > old_depth:
+                    self.conn.execute(
+                        """INSERT INTO addresses(address, depth, status, attempts, last_error, updated_at)
+                           VALUES (?, ?, 'queued', 0, '', ?)""", (address, depth, now)
+                    )
+                    count += 1
+                    inserted += 1
+                    wakeups.append(WorkItem(address, depth))
+                elif depth > int(row[0]):
+                    status = str(row[1])
                     new_status = "in_progress" if status == "in_progress" else "queued"
                     self.conn.execute(
-                        """
-                        UPDATE addresses
-                        SET depth=?, status=?, attempts=0, last_error='', updated_at=?
-                        WHERE address=?
-                        """,
-                        (depth, new_status, now, address),
+                        """UPDATE addresses SET depth=?, status=?, attempts=0, last_error='', updated_at=?
+                           WHERE address=?""", (depth, new_status, now, address)
                     )
-                    self.stats.frontier_upgraded += 1
-                    # queued already has a queue token; in_progress will be requeued by complete().
-                    should_queue = status in {"done", "failed"}
-
+                    upgraded += 1
+                    # Existing queued work already has a token. Active work requeues on completion.
+                    if status in {"done", "failed"}:
+                        wakeups.append(WorkItem(address, depth))
             self.conn.execute("COMMIT")
-            return should_queue
-        except Exception:
+        except BaseException:
             self.conn.execute("ROLLBACK")
             raise
+        self.stats.frontier_inserted += inserted
+        self.stats.frontier_upgraded += upgraded
+        return wakeups
 
     def queued_items(self) -> list[WorkItem]:
         rows = self.conn.execute(
@@ -712,7 +766,8 @@ class StateStore:
                 self.conn.execute("COMMIT")
                 return None
 
-            attempts = old_attempts + 1
+            # Failure at a superseded depth must not consume the new depth's budget.
+            attempts = 0 if durable_depth > item.depth else old_attempts + 1
             retry = attempts <= CFG.max_address_retries
             self.conn.execute(
                 """
@@ -752,21 +807,18 @@ class StateStore:
 
     def insert_transaction_ids(self, ids: Iterable[str]) -> int:
         now = int(time.time())
-        inserted = 0
+        before = self.conn.total_changes
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            for record_id in ids:
-                cur = self.conn.execute(
-                    "INSERT OR IGNORE INTO transaction_ids(record_id, created_at) VALUES (?, ?)",
-                    (record_id, now),
-                )
-                if cur.rowcount == 1:
-                    inserted += 1
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO transaction_ids(record_id, created_at) VALUES (?, ?)",
+                ((record_id, now) for record_id in ids),
+            )
             self.conn.execute("COMMIT")
-            return inserted
-        except Exception:
+        except BaseException:
             self.conn.execute("ROLLBACK")
             raise
+        return self.conn.total_changes - before
 
     def counts(self) -> dict[str, int]:
         result = {"queued": 0, "in_progress": 0, "done": 0, "failed": 0}
@@ -809,18 +861,21 @@ class EtherscanClient:
     async def _request(self, params: dict[str, Any]) -> Optional[dict[str, Any]]:
         last_error = "request failed"
         for attempt in range(CFG.max_request_retries):
-            if self.stop_event.is_set() or not await self.limiter.acquire(self.stop_event):
+            if self.stop_event.is_set():
                 return None
-            if attempt:
-                self.stats.request_retries += 1
-
             retry_delay: Optional[float] = None
             try:
                 # Backoff happens after leaving this semaphore: a throttled request
                 # must not keep other workers from using the available connections.
                 async with self.semaphore:
-                    async with self.session.get(CFG.base_url, params=params) as response:
-                        self.stats.requests += 1
+                    # Acquire the token after the semaphore: tokens must not accumulate
+                    # in a backlog of workers waiting for a connection slot.
+                    if not await self.limiter.acquire(self.stop_event):
+                        return None
+                    if attempt:
+                        self.stats.request_retries += 1
+                    self.stats.requests += 1
+                    async with self.session.get(CFG.base_url, params=params, allow_redirects=False) as response:
                         status = response.status
                         if status in RETRYABLE_HTTP:
                             self.stats.http_errors += 1
@@ -828,14 +883,15 @@ class EtherscanClient:
                             retry_delay = parse_retry_after(
                                 response.headers.get("Retry-After"), CFG.max_retry_after_sec
                             )
+                            if retry_delay is not None and status in {429, 503}:
+                                self.limiter.defer(retry_delay)
                         elif status in {401, 403}:
-                            body = await response.text()
-                            raise FatalAPIError(f"HTTP {status}: {body[:500]}")
+                            self.stats.http_errors += 1
+                            raise FatalAPIError(f"HTTP {status}: access denied")
                         elif status != 200:
                             self.stats.http_errors += 1
-                            body = await response.text()
-                            last_error = f"HTTP {status}: {body[:300]}"
-                            if 400 <= status < 500:
+                            last_error = f"HTTP {status}"
+                            if 300 <= status < 500:
                                 raise FatalAPIError(last_error)
                         else:
                             try:
@@ -860,13 +916,19 @@ class EtherscanClient:
                                         )
                                     self.stats.soft_errors += 1
                                     last_error = message
+                                elif str(data.get("status", "")) not in {"0", "1"}:
+                                    self.stats.soft_errors += 1
+                                    last_error = "missing or invalid Etherscan response status"
                                 else:
                                     return data
             except FatalAPIError:
                 raise
+            except (aiohttp.InvalidURL, aiohttp.ClientConnectorCertificateError) as exc:
+                raise FatalAPIError(f"Invalid API URL or TLS certificate ({type(exc).__name__})") from None
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 self.stats.http_errors += 1
-                last_error = repr(exc)
+                # aiohttp exceptions can contain the complete URL (including apikey).
+                last_error = type(exc).__name__
 
             if attempt + 1 >= CFG.max_request_retries:
                 break
@@ -882,7 +944,7 @@ class EtherscanClient:
         )
         return None
 
-    async def fetch_action(self, address: str, action: str) -> FetchOutcome:
+    async def fetch_action(self, address: str, action: str, *, prior_rows: int = 0) -> FetchOutcome:
         result: list[dict[str, Any]] = []
         page = 1
         seen_signatures: set[str] = set()
@@ -913,13 +975,16 @@ class EtherscanClient:
 
             valid_rows: list[dict[str, Any]] = page_rows
             self.stats.api_rows += len(valid_rows)
+            if len(valid_rows) > CFG.page_size:
+                return FetchOutcome(ok=False, error=f"oversized API page for {action} page {page}")
 
             if valid_rows:
-                # Hash the complete page identity. Comparing only first/last rows can
-                # falsely flag distinct pages that happen to share boundary records.
+                # Confirmations and other incidental API fields can change on retry.
+                # Compare the complete multiset of durable record identities instead.
+                kind = "internal" if action == "txlistinternal" else "normal"
+                identity = sorted(transaction_record_id(row, kind) for row in valid_rows)
                 signature = hashlib.sha256(
-                    json.dumps(valid_rows, sort_keys=True, ensure_ascii=False,
-                               separators=(",", ":")).encode("utf-8")
+                    json.dumps(identity, separators=(",", ":")).encode("utf-8")
                 ).hexdigest()
                 if signature in seen_signatures:
                     return FetchOutcome(
@@ -928,7 +993,7 @@ class EtherscanClient:
                     )
                 seen_signatures.add(signature)
 
-            if CFG.max_txs_per_address and len(result) + len(valid_rows) > CFG.max_txs_per_address:
+            if CFG.max_txs_per_address and prior_rows + len(result) + len(valid_rows) > CFG.max_txs_per_address:
                 raise SafetyLimitError(
                     f"MAX_TXS_PER_ADDRESS={CFG.max_txs_per_address} exceeded for {action}"
                 )
@@ -950,19 +1015,14 @@ class EtherscanClient:
         if not CFG.include_internal_txs:
             return normal
 
-        internal = await self.fetch_action(address, "txlistinternal")
+        internal = await self.fetch_action(address, "txlistinternal", prior_rows=len(normal.transactions))
         if not internal.ok:
             return internal
         for tx in internal.transactions:
             tx["_kind"] = "internal"
 
-        combined = normal.transactions + internal.transactions
-        if CFG.max_txs_per_address and len(combined) > CFG.max_txs_per_address:
-            raise SafetyLimitError(
-                f"MAX_TXS_PER_ADDRESS={CFG.max_txs_per_address} exceeded "
-                "across normal + internal transactions"
-            )
-        return FetchOutcome(ok=True, transactions=combined)
+        normal.transactions.extend(internal.transactions)
+        return normal
 
 
 # =============================================================================
@@ -970,19 +1030,23 @@ class EtherscanClient:
 # =============================================================================
 
 
-async def load_output_ids(path: Path) -> set[str]:
+def scan_output_ids(path: Path) -> set[str]:
     ids: set[str] = set()
     if not path.exists():
         return ids
 
     logger.info("Scanning existing output for restart dedupe: %s", path)
-    async with aiofiles.open(path, "rb+") as file:
+    with path.open("rb+") as file:
         offset = 0
-        line_no = 0
-        async for line in file:
-            line_no += 1
+        for line_no, line in enumerate(file, start=1):
             end_offset = offset + len(line)
             if not line.strip():
+                if not line.endswith(b"\n"):
+                    # An interrupted whitespace-only append is not a record.
+                    file.truncate(offset)
+                    file.flush()
+                    if CFG.fsync_writes:
+                        os.fsync(file.fileno())
                 offset = end_offset
                 continue
             try:
@@ -993,33 +1057,42 @@ async def load_output_ids(path: Path) -> set[str]:
                 if isinstance(record_id, str) and record_id:
                     ids.add(record_id)
                 elif isinstance(row.get("hash"), str) and TX_HASH_RE.fullmatch(row["hash"]):
-                    # Compatibility with old normal-transaction-only output.
+                    # Compatibility with old normal-only output.
                     ids.add(f"normal:{row['hash'].lower()}")
                 else:
                     raise ValueError("missing transaction record ID")
-            except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError) as exc:
-                # An interrupted append can leave a non-terminated, invalid final
-                # line. Only that tail is safe to discard; earlier damage is fatal.
-                if not line.endswith(b"\n") and await file.tell() == (await file.seek(0, 2)):
-                    await file.truncate(offset)
-                    await file.flush()
+            except (UnicodeDecodeError, ValueError, TypeError) as exc:
+                # Binary iteration can only return a non-terminated line at EOF.
+                if not line.endswith(b"\n"):
+                    file.truncate(offset)
+                    file.flush()
                     if CFG.fsync_writes:
-                        await asyncio.to_thread(os.fsync, file.fileno())
+                        os.fsync(file.fileno())
                     logger.warning("Discarded interrupted trailing NDJSON line %s: %s", line_no, exc)
                     break
                 raise RuntimeError(f"Corrupt OUTPUT_FILE line {line_no}: {exc}") from exc
             if not line.endswith(b"\n"):
-                # Valid but non-terminated record: append the missing delimiter.
-                await file.seek(end_offset)
-                await file.write(b"\n")
-                await file.flush()
+                file.seek(end_offset)
+                file.write(b"\n")
+                file.flush()
                 if CFG.fsync_writes:
-                    await asyncio.to_thread(os.fsync, file.fileno())
+                    os.fsync(file.fileno())
                 logger.warning("Restored missing newline in final output record")
                 break
             offset = end_offset
     logger.info("Loaded %s output record IDs", len(ids))
     return ids
+
+
+async def load_output_ids(path: Path) -> set[str]:
+    # Buffered synchronous scanning avoids one executor round trip per NDJSON line.
+    task = asyncio.create_task(asyncio.to_thread(scan_output_ids, path))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # Keep the file lock until the scanner has stopped touching the file.
+        await asyncio.gather(task, return_exceptions=True)
+        raise
 
 
 async def writer_loop(
@@ -1029,7 +1102,7 @@ async def writer_loop(
     stats: Stats,
 ) -> None:
     CFG.output_file.parent.mkdir(parents=True, exist_ok=True)
-    async with aiofiles.open(CFG.output_file, "a", encoding="utf-8") as file:
+    async with aiofiles.open(CFG.output_file, "a", encoding="utf-8", newline="\n") as file:
         while True:
             request = await queue.get()
             try:
@@ -1058,7 +1131,8 @@ async def writer_loop(
                         await asyncio.to_thread(os.fsync, file.fileno())
                     output_ids.update(tx.record_id for tx in to_append)
 
-                store.insert_transaction_ids(unique.keys())
+                if to_append:
+                    store.insert_transaction_ids(tx.record_id for tx in to_append)
                 appended = len(to_append)
                 stats.tx_written += appended
                 stats.tx_duplicates += len(request.transactions) - appended
@@ -1165,6 +1239,24 @@ async def enqueue_retry_with_backoff(
         await work_queue.put(item)
 
 
+async def retry_address(
+    store: StateStore, item: WorkItem, error: str,
+    work_queue: asyncio.Queue[WorkItem], stop_event: asyncio.Event, stats: Stats,
+) -> None:
+    if stop_event.is_set():
+        return  # recovery will requeue the in-progress address
+    retry_item = store.mark_retry_or_failed(item, redact_secret(error))
+    if retry_item is None:
+        stats.addresses_failed += 1
+        return
+    stats.address_retries += 1
+    attempts_row = store.conn.execute(
+        "SELECT attempts FROM addresses WHERE address=?", (item.address,)
+    ).fetchone()
+    attempts = int(attempts_row[0]) if attempts_row else 1
+    await enqueue_retry_with_backoff(work_queue, retry_item, attempts, stop_event)
+
+
 async def worker_loop(
     worker_id: int,
     client: EtherscanClient,
@@ -1177,11 +1269,9 @@ async def worker_loop(
 ) -> None:
     while True:
         item = await work_queue.get()
-        claimed: Optional[WorkItem] = None
         try:
             if stop_event.is_set():
                 continue
-
             claimed = store.claim(item.address)
             if claimed is None:
                 continue
@@ -1189,69 +1279,45 @@ async def worker_loop(
 
             outcome = await client.fetch_transactions(item.address)
             if not outcome.ok:
-                if stop_event.is_set():
-                    # Shutdown is not an address failure; recover() will requeue.
-                    continue
-                retry_item = store.mark_retry_or_failed(item, outcome.error)
-                if retry_item is not None and not stop_event.is_set():
-                    stats.address_retries += 1
-                    # Address-level backoff avoids a hot retry loop after HTTP retries fail.
-                    attempts_row = store.conn.execute(
-                        "SELECT attempts FROM addresses WHERE address=?", (item.address,)
-                    ).fetchone()
-                    attempts = int(attempts_row[0]) if attempts_row else 1
-                    await enqueue_retry_with_backoff(
-                        work_queue, retry_item, attempts, stop_event
-                    )
-                else:
-                    stats.addresses_failed += 1
+                await retry_address(store, item, outcome.error, work_queue, stop_event, stats)
                 continue
-
-            records, neighbors = parse_transactions(outcome.transactions, stats)
+            if stop_event.is_set():
+                continue
+            try:
+                records, neighbors = parse_transactions(outcome.transactions, stats)
+            except MalformedTransactionError as exc:
+                logger.warning("Malformed API data for %s: %s", item.address, exc)
+                await retry_address(store, item, str(exc), work_queue, stop_event, stats)
+                continue
             if records:
                 future: asyncio.Future[int] = asyncio.get_running_loop().create_future()
                 await writer_queue.put(WriteRequest(records, future))
                 await future
 
+            if stop_event.is_set():
+                continue
             if item.depth > 1:
-                next_depth = item.depth - 1
-                for neighbor in neighbors:
-                    if neighbor == item.address:
-                        continue
-                    if store.enqueue(neighbor, next_depth):
-                        await work_queue.put(WorkItem(neighbor, next_depth))
+                neighbors.discard(item.address)
+                for neighbor in store.enqueue_many(sorted(neighbors), item.depth - 1):
+                    work_queue.put_nowait(neighbor)
 
             requeue_item = store.complete(item)
             if requeue_item is not None:
-                if not stop_event.is_set():
-                    await work_queue.put(requeue_item)
+                work_queue.put_nowait(requeue_item)
             else:
                 stats.addresses_done += 1
 
-        except FatalAPIError as exc:
-            logger.error("Fatal Etherscan API error: %s", exc)
-            # Leave in_progress for recover() so fixing a key or configuration
-            # permits a restart without permanently failing this address.
-            fatal_event.set()
-            stop_event.set()
-        except (FrontierLimitError, SafetyLimitError) as exc:
-            logger.error("Crawl safety limit reached: %s", exc)
+        except (FatalAPIError, FrontierLimitError, SafetyLimitError) as exc:
+            logger.error("Crawl stopped: %s", redact_secret(str(exc)))
             fatal_event.set()
             stop_event.set()
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception:
+            # Local persistence/programming errors must not consume address retry budgets.
             logger.exception("Worker %s failed for %s", worker_id, item.address)
-            if claimed is not None:
-                retry_item = store.mark_retry_or_failed(item, repr(exc))
-                if retry_item is not None and not stop_event.is_set():
-                    stats.address_retries += 1
-                    await work_queue.put(retry_item)
-                else:
-                    stats.addresses_failed += 1
-            else:
-                fatal_event.set()
-                stop_event.set()
+            fatal_event.set()
+            stop_event.set()
         finally:
             work_queue.task_done()
 
@@ -1301,13 +1367,75 @@ async def monitor_loop(
 # =============================================================================
 
 
+def state_sidecars(path: Path) -> tuple[Path, ...]:
+    return tuple(Path(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal"))
+
+
+def lock_path(path: Path) -> Path:
+    return Path(str(path.resolve()) + ".crawler.lock")
+
+
+@contextmanager
+def exclusive_file_lock(path: Path) -> Iterator[None]:
+    """Keep a persistent lock inode; deleting it could let two crawlers run."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing symlink lock file: {path}")
+    with path.open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                # Windows locks a byte range, which may extend beyond EOF.
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot acquire exclusive crawler lock: {path}") from exc
+        # Closing the handle releases the OS lock, including after process exit.
+        yield
+
+
 def remove_state_files(path: Path) -> None:
-    for candidate in (path, Path(str(path) + "-wal"), Path(str(path) + "-shm")):
+    for candidate in (path, *state_sidecars(path)):
         candidate.unlink(missing_ok=True)
 
 
+async def finish_writer(task: asyncio.Task[None], queue: asyncio.Queue[Optional[WriteRequest]]) -> None:
+    """Stop a FIFO writer without waiting forever on a queue whose consumer died."""
+    if task.done():
+        await task
+        return
+    sentinel = asyncio.create_task(queue.put(None))
+    try:
+        await asyncio.wait({sentinel, task}, return_when=asyncio.FIRST_COMPLETED)
+        if not task.done():
+            await sentinel
+        await task
+    finally:
+        if not sentinel.done():
+            sentinel.cancel()
+        await asyncio.gather(sentinel, return_exceptions=True)
+
+
 async def run() -> int:
-    CFG.validate()
+    global CFG
+    original_config = CFG
+    if CFG.reset_state and (CFG.output_file.is_symlink() or CFG.state_db.is_symlink()):
+        raise RuntimeError("RESET_STATE requires non-symlink output and state paths")
+    CFG = replace(CFG, output_file=CFG.output_file.resolve(), state_db=CFG.state_db.resolve())
+    try:
+        CFG.validate()
+        with ExitStack() as locks:
+            for path in sorted((lock_path(CFG.output_file), lock_path(CFG.state_db))):
+                locks.enter_context(exclusive_file_lock(path))
+            return await run_locked()
+    finally:
+        CFG = original_config
+
+
+async def run_locked() -> int:
     start = normalize_address(CFG.start_address)
     if not start:
         raise RuntimeError("START_ADDRESS is not a valid EVM address")
@@ -1322,6 +1450,11 @@ async def run() -> int:
     if CFG.reset_state:
         CFG.output_file.unlink(missing_ok=True)
         remove_state_files(CFG.state_db)
+
+    if (not CFG.state_db.exists() and CFG.output_file.exists()
+            and CFG.output_file.stat().st_size > 0):
+        raise RuntimeError("Existing output has no semantic metadata: matching STATE_DB is missing. "
+                           "Restore the database or use RESET_STATE=true.")
 
     stats = Stats()
     store = StateStore(CFG.state_db, stats)
@@ -1343,19 +1476,28 @@ async def run() -> int:
         except (NotImplementedError, RuntimeError):
             pass
 
+    state_bound = False
     try:
-        store.bind_semantics(state_semantics(start))
+        # Check provenance before touching the output or changing crawl status.
+        output_nonempty = CFG.output_file.exists() and CFG.output_file.stat().st_size > 0
+        store.bind_semantics(state_semantics(start), output_nonempty=output_nonempty)
+        state_bound = True
         recovered = store.recover()
         if recovered:
             logger.warning("Recovered %s interrupted in-progress address(es)", recovered)
 
-        store.enqueue(start, CFG.depth)
         output_ids = await load_output_ids(CFG.output_file)
         store.assert_output_consistent(output_ids)
         repaired = store.insert_transaction_ids(output_ids)
         if repaired:
             logger.info("Reconciled %s transaction IDs into SQLite", repaired)
 
+        if stop_event.is_set():
+            return 130
+        existing_depth = store.conn.execute("SELECT depth FROM addresses WHERE address=?", (start,)).fetchone()
+        if existing_depth and int(existing_depth[0]) > CFG.depth:
+            logger.warning("CRAWL_DEPTH cannot shrink an existing frontier; use RESET_STATE=true to reduce it")
+        store.enqueue(start, CFG.depth)
         queued = store.queued_items()
         if not queued:
             counts = store.counts()
@@ -1371,6 +1513,7 @@ async def run() -> int:
         )
         for item in queued:
             work_queue.put_nowait(item)
+        del queued
 
         timeout = aiohttp.ClientTimeout(
             total=CFG.request_timeout_sec,
@@ -1386,7 +1529,7 @@ async def run() -> int:
         )
         headers = {
             "Accept": "application/json",
-            "User-Agent": "etherscan-bfs-crawler/19.0",
+            "User-Agent": "etherscan-bfs-crawler/20.0",
         }
         limiter = TokenBucket(CFG.rate_limit_per_sec, CFG.burst_size)
         semaphore = asyncio.Semaphore(CFG.concurrent_requests)
@@ -1419,59 +1562,49 @@ async def run() -> int:
             join_task = asyncio.create_task(work_queue.join(), name="work-join")
             stop_task = asyncio.create_task(stop_event.wait(), name="stop-wait")
 
-            done, _ = await asyncio.wait(
-                {join_task, stop_task, writer_task, *workers},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-
-            unexpected_workers = [worker for worker in workers if worker in done]
-            if unexpected_workers:
-                for worker in unexpected_workers:
-                    if worker.cancelled():
-                        logger.error("Worker %s was unexpectedly cancelled", worker.get_name())
-                    elif worker.exception() is not None:
-                        logger.error("Worker %s crashed: %r", worker.get_name(), worker.exception())
-                    else:
-                        logger.error("Worker %s exited unexpectedly", worker.get_name())
-                fatal_event.set()
+            normal_drain = False
+            try:
+                done, _ = await asyncio.wait(
+                    {join_task, stop_task, writer_task, monitor_task, *workers},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in (*workers, writer_task, monitor_task):
+                    if task not in done:
+                        continue
+                    if task is monitor_task and stop_event.is_set() and not task.cancelled() and task.exception() is None:
+                        continue
+                    detail = "cancelled" if task.cancelled() else repr(task.exception())
+                    logger.error("Task %s exited unexpectedly: %s", task.get_name(), redact_secret(detail))
+                    fatal_event.set()
+                    stop_event.set()
+                normal_drain = join_task in done and not stop_event.is_set()
+            finally:
                 stop_event.set()
-
-            normal_drain = join_task in done and not stop_event.is_set()
-
-            if writer_task in done:
-                try:
-                    exc = writer_task.exception()
-                except asyncio.CancelledError:
-                    exc = RuntimeError("writer task was unexpectedly cancelled")
-                if exc is not None:
-                    logger.error("Writer task failed: %r", exc)
-                else:
-                    logger.error("Writer task exited unexpectedly")
-                fatal_event.set()
-                stop_event.set()
-            elif normal_drain:
-                stop_event.set()
-
-            # Stop workers. Any address cancelled while in_progress is requeued below.
-            for worker in workers:
-                worker.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
-
-            # Requests already put into the writer queue must finish before writer shutdown.
-            if not writer_task.done():
-                await writer_queue.join()
-                await writer_queue.put(None)
-                await writer_task
-            else:
-                await asyncio.gather(writer_task, return_exceptions=True)
-
-            monitor_task.cancel()
-            await asyncio.gather(monitor_task, return_exceptions=True)
-
-            for task in (join_task, stop_task):
-                if not task.done():
+                # No more producers after workers are cancelled. FIFO sentinel drains
+                # accepted writes, even if the writer queue is full when shutdown begins.
+                for task in (*workers, monitor_task, join_task, stop_task):
                     task.cancel()
-            await asyncio.gather(join_task, stop_task, return_exceptions=True)
+                await asyncio.gather(*workers, monitor_task, join_task, stop_task, return_exceptions=True)
+                writer_shutdown = asyncio.create_task(finish_writer(writer_task, writer_queue))
+                try:
+                    await asyncio.shield(writer_shutdown)
+                except asyncio.CancelledError:
+                    if not writer_shutdown.cancelled():
+                        # Cancellation of the supervisor must not interrupt an append.
+                        await asyncio.gather(writer_shutdown, return_exceptions=True)
+                        raise
+                    logger.error("Writer was cancelled unexpectedly")
+                    fatal_event.set()
+                except Exception:
+                    logger.exception("Writer failed during shutdown")
+                    fatal_event.set()
+                finally:
+                    # Resolve any abandoned requests after a writer failure.
+                    while not writer_queue.empty():
+                        pending = writer_queue.get_nowait()
+                        if pending is not None and not pending.done.done():
+                            pending.done.cancel()
+                        writer_queue.task_done()
 
         # Make the DB immediately restart-clean even after Ctrl+C/fatal cancellation.
         requeued = store.recover()
@@ -1492,6 +1625,9 @@ async def run() -> int:
             return 2
         if not normal_drain:
             return 130
+        if counts["queued"] or counts["in_progress"]:
+            logger.error("Work queue drained with unfinished durable work")
+            return 2
         if counts["failed"]:
             # Crawl completed as far as possible but contains permanently failed addresses.
             return 3
@@ -1502,7 +1638,11 @@ async def run() -> int:
                 loop.remove_signal_handler(sig)
             except (NotImplementedError, RuntimeError):
                 pass
-        store.close()
+        try:
+            if state_bound:
+                store.recover()
+        finally:
+            store.close()
 
 
 def main() -> int:
