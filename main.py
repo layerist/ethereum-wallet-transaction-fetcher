@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Reliable Async Etherscan BFS Crawler v20
+Reliable Async Etherscan BFS Crawler v21
 
 Key improvements over v17:
 - Validates transaction hashes and required numeric fields instead of silently coercing corrupt data.
@@ -36,6 +36,14 @@ Additional reliability improvements in v20:
 - Batches frontier updates, detects stable pagination cycles and bounds combined fetches.
 - Refuses unbound existing output; preserves the durable schema and record IDs.
 
+Additional improvements in v21:
+- Rejects overlapping pages with unambiguous transaction identities and handles capped page sizes.
+- Preserves request failure details and coordinates throttling even without Retry-After.
+- Validates stored record identities before deduplication and avoids redundant SQLite writes.
+- Bounds temporary writer serialization buffers and protects shutdown from repeated cancellation.
+- Stops workers promptly without draining the remaining in-memory frontier on shutdown.
+- Keeps v20 environment variables, durable schema and record ID format unchanged.
+
 Required environment variables:
   ETHERSCAN_API_KEY=...
   START_ADDRESS=0x...
@@ -56,7 +64,7 @@ Common optional variables:
   FSYNC_WRITES=false
 
 Safety limits (0 = unlimited):
-  MAX_PAGES_PER_ADDRESS=0
+  MAX_PAGES_PER_ADDRESS=0  # per endpoint, including any page-size fallback
   MAX_TXS_PER_ADDRESS=0
   MAX_FRONTIER_ADDRESSES=0
 
@@ -79,11 +87,11 @@ import signal
 import sqlite3
 import time
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from email.utils import parsedate_to_datetime
 from datetime import timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional, TypeVar
 from urllib.parse import urlsplit
 
 import aiofiles
@@ -316,6 +324,10 @@ class FatalAPIError(RuntimeError):
     pass
 
 
+class RequestExhaustedError(RuntimeError):
+    """The request retry budget was exhausted without a usable response."""
+
+
 class FrontierLimitError(RuntimeError):
     pass
 
@@ -412,7 +424,7 @@ def parse_retry_after(value: Optional[str], cap: float) -> Optional[float]:
             if retry_at.tzinfo is None:
                 retry_at = retry_at.replace(tzinfo=timezone.utc)
             return min(cap, max(0.0, retry_at.timestamp() - time.time()))
-        except (TypeError, ValueError, OverflowError):
+        except (TypeError, ValueError, OverflowError, OSError):
             return None
 
 
@@ -458,7 +470,9 @@ def classify_api_error(data: dict[str, Any]) -> str:
     return "other"
 
 
-def build_params(address: str, action: str, page: int) -> dict[str, str | int]:
+def build_params(
+    address: str, action: str, page: int, *, page_size: Optional[int] = None
+) -> dict[str, str | int]:
     return {
         "chainid": CFG.chain_id,
         "module": "account",
@@ -467,7 +481,7 @@ def build_params(address: str, action: str, page: int) -> dict[str, str | int]:
         "startblock": CFG.startblock,
         "endblock": CFG.endblock,
         "page": page,
-        "offset": CFG.page_size,
+        "offset": CFG.page_size if page_size is None else page_size,
         "sort": "asc",
         "apikey": CFG.api_key,
     }
@@ -789,21 +803,22 @@ class StateStore:
             self.conn.execute("ROLLBACK")
             raise
 
-    def assert_output_consistent(self, output_ids: set[str]) -> None:
+    def assert_output_consistent(self, output_ids: set[str]) -> int:
         """NDJSON is authoritative: never resume with durable IDs missing from it."""
-        missing = self.conn.execute("SELECT COUNT(*) FROM transaction_ids").fetchone()[0]
-        if missing > len(output_ids):
+        indexed_count = self.conn.execute("SELECT COUNT(*) FROM transaction_ids").fetchone()[0]
+        if indexed_count > len(output_ids):
             raise RuntimeError(
                 "STATE_DB contains transaction IDs absent from OUTPUT_FILE. "
                 "Restore the original output or use RESET_STATE=true."
             )
-        if missing:
+        if indexed_count:
             for (record_id,) in self.conn.execute("SELECT record_id FROM transaction_ids"):
                 if record_id not in output_ids:
                     raise RuntimeError(
                         "STATE_DB contains transaction IDs absent from OUTPUT_FILE. "
                         "Restore the original output or use RESET_STATE=true."
                     )
+        return indexed_count
 
     def insert_transaction_ids(self, ids: Iterable[str]) -> int:
         now = int(time.time())
@@ -883,7 +898,14 @@ class EtherscanClient:
                             retry_delay = parse_retry_after(
                                 response.headers.get("Retry-After"), CFG.max_retry_after_sec
                             )
-                            if retry_delay is not None and status in {429, 503}:
+                            if status in {429, 503}:
+                                if retry_delay is None:
+                                    retry_delay = min(
+                                        CFG.retry_cap_sec,
+                                        max(CFG.retry_base_sec, full_jitter_delay(
+                                            attempt, CFG.retry_base_sec, CFG.retry_cap_sec
+                                        )),
+                                    )
                                 self.limiter.defer(retry_delay)
                         elif status in {401, 403}:
                             self.stats.http_errors += 1
@@ -898,7 +920,7 @@ class EtherscanClient:
                                 data = await response.json(content_type=None)
                             except (aiohttp.ContentTypeError, ValueError) as exc:
                                 self.stats.http_errors += 1
-                                last_error = f"invalid JSON: {exc}"
+                                last_error = f"invalid JSON: {type(exc).__name__}"
                             else:
                                 if not isinstance(data, dict):
                                     self.stats.http_errors += 1
@@ -916,6 +938,15 @@ class EtherscanClient:
                                         )
                                     self.stats.soft_errors += 1
                                     last_error = message
+                                    raw_error = api_error_text(data, redact=False).lower()
+                                    if any(token in raw_error for token in ("rate limit", "too many requests")):
+                                        retry_delay = min(
+                                            CFG.retry_cap_sec,
+                                            max(CFG.retry_base_sec, full_jitter_delay(
+                                                attempt, CFG.retry_base_sec, CFG.retry_cap_sec
+                                            )),
+                                        )
+                                        self.limiter.defer(retry_delay)
                                 elif str(data.get("status", "")) not in {"0", "1"}:
                                     self.stats.soft_errors += 1
                                     last_error = "missing or invalid Etherscan response status"
@@ -940,20 +971,28 @@ class EtherscanClient:
 
         logger.debug(
             "Request exhausted retries action=%s address=%s: %s",
-            params.get("action"), params.get("address"), last_error,
+            params.get("action"), params.get("address"), redact_secret(last_error),
         )
-        return None
+        raise RequestExhaustedError(redact_secret(last_error))
 
     async def fetch_action(self, address: str, action: str, *, prior_rows: int = 0) -> FetchOutcome:
         result: list[dict[str, Any]] = []
         page = 1
+        pages_requested = 0
+        page_size = CFG.page_size
+        kind = "internal" if action == "txlistinternal" else "normal"
         seen_signatures: set[str] = set()
+        seen_explicit_ids: set[str] = set()
 
         while not self.stop_event.is_set():
-            if CFG.max_pages_per_address and page > CFG.max_pages_per_address:
+            if CFG.max_pages_per_address and pages_requested >= CFG.max_pages_per_address:
                 raise SafetyLimitError(f"MAX_PAGES_PER_ADDRESS exceeded for {action}")
 
-            data = await self._request(build_params(address, action, page))
+            pages_requested += 1
+            try:
+                data = await self._request(build_params(address, action, page, page_size=page_size))
+            except RequestExhaustedError as exc:
+                return FetchOutcome(ok=False, error=f"{action} page {page}: {exc}")
             if data is None:
                 return FetchOutcome(ok=False, error=f"request failed for {action} page {page}")
             self.stats.pages += 1
@@ -975,14 +1014,40 @@ class EtherscanClient:
 
             valid_rows: list[dict[str, Any]] = page_rows
             self.stats.api_rows += len(valid_rows)
-            if len(valid_rows) > CFG.page_size:
+            if len(valid_rows) > page_size:
                 return FetchOutcome(ok=False, error=f"oversized API page for {action} page {page}")
+
+            # A server may silently clamp a larger requested offset to 1,000.
+            # Restart with the explicit supported size rather than mistaking a capped
+            # page for EOF or assuming how the server computes the next offset.
+            if page_size > 1_000 and len(valid_rows) == 1_000:
+                logger.warning("Possible server page-size cap for %s; restarting %s with offset=1000", address, action)
+                page_size = 1_000
+                page = 1
+                result.clear()
+                seen_signatures.clear()
+                seen_explicit_ids.clear()
+                continue
 
             if valid_rows:
                 # Confirmations and other incidental API fields can change on retry.
                 # Compare the complete multiset of durable record identities instead.
-                kind = "internal" if action == "txlistinternal" else "normal"
-                identity = sorted(transaction_record_id(row, kind) for row in valid_rows)
+                identity: list[str] = []
+                explicit_ids: set[str] = set()
+                for row in valid_rows:
+                    record_id = transaction_record_id(row, kind)
+                    identity.append(record_id)
+                    # Fallback internal IDs can collide for indistinguishable traces;
+                    # preserve their existing deduplication semantics.
+                    trace = row.get("traceId")
+                    if kind == "normal" or (trace is not None and str(trace).strip()):
+                        if record_id in explicit_ids or record_id in seen_explicit_ids:
+                            return FetchOutcome(
+                                ok=False, error=f"duplicate or overlapping transaction IDs for {action} page {page}"
+                            )
+                        explicit_ids.add(record_id)
+                seen_explicit_ids.update(explicit_ids)
+                identity.sort()
                 signature = hashlib.sha256(
                     json.dumps(identity, separators=(",", ":")).encode("utf-8")
                 ).hexdigest()
@@ -999,7 +1064,7 @@ class EtherscanClient:
                 )
 
             result.extend(valid_rows)
-            if len(page_rows) < CFG.page_size:
+            if len(page_rows) < page_size:
                 return FetchOutcome(ok=True, transactions=result)
             page += 1
 
@@ -1030,6 +1095,31 @@ class EtherscanClient:
 # =============================================================================
 
 
+def output_record_id(row: Any) -> str:
+    if not isinstance(row, dict):
+        raise ValueError("expected a JSON object")
+    record_id = row.get("record_id")
+    tx_hash = row.get("hash")
+    kind = row.get("kind")
+    if record_id in (None, ""):
+        if kind not in (None, "normal") or not isinstance(tx_hash, str) or not TX_HASH_RE.fullmatch(tx_hash):
+            raise ValueError("missing transaction record ID")
+        return f"normal:{tx_hash.lower()}"  # Legacy normal-only output.
+    if not isinstance(record_id, str):
+        raise ValueError("invalid transaction record ID")
+    parts = record_id.split(":", 2)
+    if (len(parts) < 2 or not TX_HASH_RE.fullmatch(parts[1])
+            or parts[1] != parts[1].lower()
+            or not ((parts[0] == "normal" and len(parts) == 2)
+                    or (parts[0] == "internal" and len(parts) == 3 and parts[2].strip()))):
+        raise ValueError("invalid transaction record ID")
+    if tx_hash is not None and (not isinstance(tx_hash, str) or tx_hash.lower() != parts[1]):
+        raise ValueError("record ID does not match transaction hash")
+    if kind is not None and kind != parts[0]:
+        raise ValueError("record ID does not match transaction kind")
+    return record_id
+
+
 def scan_output_ids(path: Path) -> set[str]:
     ids: set[str] = set()
     if not path.exists():
@@ -1051,16 +1141,6 @@ def scan_output_ids(path: Path) -> set[str]:
                 continue
             try:
                 row = json.loads(line)
-                if not isinstance(row, dict):
-                    raise ValueError("expected a JSON object")
-                record_id = row.get("record_id")
-                if isinstance(record_id, str) and record_id:
-                    ids.add(record_id)
-                elif isinstance(row.get("hash"), str) and TX_HASH_RE.fullmatch(row["hash"]):
-                    # Compatibility with old normal-only output.
-                    ids.add(f"normal:{row['hash'].lower()}")
-                else:
-                    raise ValueError("missing transaction record ID")
             except (UnicodeDecodeError, ValueError, TypeError) as exc:
                 # Binary iteration can only return a non-terminated line at EOF.
                 if not line.endswith(b"\n"):
@@ -1070,6 +1150,12 @@ def scan_output_ids(path: Path) -> set[str]:
                         os.fsync(file.fileno())
                     logger.warning("Discarded interrupted trailing NDJSON line %s: %s", line_no, exc)
                     break
+                raise RuntimeError(f"Corrupt OUTPUT_FILE line {line_no}: {exc}") from exc
+            # A complete JSON value with an invalid identity is corruption, not an
+            # interrupted append. Do not silently truncate it, even at EOF.
+            try:
+                ids.add(output_record_id(row))
+            except ValueError as exc:
                 raise RuntimeError(f"Corrupt OUTPUT_FILE line {line_no}: {exc}") from exc
             if not line.endswith(b"\n"):
                 file.seek(end_offset)
@@ -1084,15 +1170,44 @@ def scan_output_ids(path: Path) -> set[str]:
     return ids
 
 
+T = TypeVar("T")
+
+
+async def await_protected(task: asyncio.Task[T]) -> T:
+    """Wait for a critical task even if its caller is cancelled repeatedly."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise
+            cancelled = True
+        except Exception:
+            break  # Retrieve the original exception below.
+    if cancelled:
+        # Retrieve failures to avoid unhandled-task warnings, but preserve cancellation.
+        if not task.cancelled():
+            task.exception()
+        raise asyncio.CancelledError
+    return task.result()
+
+
 async def load_output_ids(path: Path) -> set[str]:
-    # Buffered synchronous scanning avoids one executor round trip per NDJSON line.
-    task = asyncio.create_task(asyncio.to_thread(scan_output_ids, path))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        # Keep the file lock until the scanner has stopped touching the file.
-        await asyncio.gather(task, return_exceptions=True)
-        raise
+    # Keep the file lock until the background scanner stops touching the file.
+    return await await_protected(asyncio.create_task(asyncio.to_thread(scan_output_ids, path)))
+
+
+TRANSACTION_FIELDS = tuple(field.name for field in fields(Transaction))
+WRITER_CHUNK_SIZE = 1_000
+
+
+def serialize_transaction(tx: Transaction) -> str:
+    # All fields are scalar; asdict's recursive deep copies are unnecessary.
+    return json.dumps(
+        {name: getattr(tx, name) for name in TRANSACTION_FIELDS},
+        ensure_ascii=True, separators=(",", ":"),
+    ) + "\n"
 
 
 async def writer_loop(
@@ -1121,11 +1236,12 @@ async def writer_loop(
                 # flushed do we mirror IDs into SQLite. If the process dies in-between,
                 # startup rescans NDJSON and repairs SQLite without duplicating output.
                 if to_append:
-                    payload = "".join(
-                        json.dumps(asdict(tx), ensure_ascii=False, separators=(",", ":")) + "\n"
-                        for tx in to_append
-                    )
-                    await file.write(payload)
+                    for offset in range(0, len(to_append), WRITER_CHUNK_SIZE):
+                        payload = "".join(
+                            serialize_transaction(tx)
+                            for tx in to_append[offset:offset + WRITER_CHUNK_SIZE]
+                        )
+                        await file.write(payload)
                     await file.flush()
                     if CFG.fsync_writes:
                         await asyncio.to_thread(os.fsync, file.fileno())
@@ -1202,7 +1318,7 @@ def parse_transactions(
                 from_addr=from_addr,
                 to_addr=to_addr or contract_address or "",
                 value_wei=value_wei,
-                value_eth=wei_to_eth_str(value_wei),
+                value_eth=wei_to_eth_str(value_int),
                 timestamp=timestamp,
                 block_number=block_number,
                 kind=kind,
@@ -1267,11 +1383,11 @@ async def worker_loop(
     fatal_event: asyncio.Event,
     stats: Stats,
 ) -> None:
-    while True:
+    while not stop_event.is_set():
         item = await work_queue.get()
         try:
             if stop_event.is_set():
-                continue
+                return
             claimed = store.claim(item.address)
             if claimed is None:
                 continue
@@ -1430,6 +1546,9 @@ async def run() -> int:
         with ExitStack() as locks:
             for path in sorted((lock_path(CFG.output_file), lock_path(CFG.state_db))):
                 locks.enter_context(exclusive_file_lock(path))
+            # Recheck after locking: another crawler may have created files or
+            # sidecars between the initial validation and lock acquisition.
+            CFG.validate()
             return await run_locked()
     finally:
         CFG = original_config
@@ -1487,8 +1606,9 @@ async def run_locked() -> int:
             logger.warning("Recovered %s interrupted in-progress address(es)", recovered)
 
         output_ids = await load_output_ids(CFG.output_file)
-        store.assert_output_consistent(output_ids)
-        repaired = store.insert_transaction_ids(output_ids)
+        indexed_count = store.assert_output_consistent(output_ids)
+        # The subset check above proves equality when cardinalities match.
+        repaired = store.insert_transaction_ids(output_ids) if indexed_count < len(output_ids) else 0
         if repaired:
             logger.info("Reconciled %s transaction IDs into SQLite", repaired)
 
@@ -1529,7 +1649,7 @@ async def run_locked() -> int:
         )
         headers = {
             "Accept": "application/json",
-            "User-Agent": "etherscan-bfs-crawler/20.0",
+            "User-Agent": "etherscan-bfs-crawler/21.0",
         }
         limiter = TokenBucket(CFG.rate_limit_per_sec, CFG.burst_size)
         semaphore = asyncio.Semaphore(CFG.concurrent_requests)
@@ -1571,7 +1691,8 @@ async def run_locked() -> int:
                 for task in (*workers, writer_task, monitor_task):
                     if task not in done:
                         continue
-                    if task is monitor_task and stop_event.is_set() and not task.cancelled() and task.exception() is None:
+                    if (task is not writer_task and stop_event.is_set()
+                            and not task.cancelled() and task.exception() is None):
                         continue
                     detail = "cancelled" if task.cancelled() else repr(task.exception())
                     logger.error("Task %s exited unexpectedly: %s", task.get_name(), redact_secret(detail))
@@ -1580,31 +1701,30 @@ async def run_locked() -> int:
                 normal_drain = join_task in done and not stop_event.is_set()
             finally:
                 stop_event.set()
-                # No more producers after workers are cancelled. FIFO sentinel drains
-                # accepted writes, even if the writer queue is full when shutdown begins.
-                for task in (*workers, monitor_task, join_task, stop_task):
-                    task.cancel()
-                await asyncio.gather(*workers, monitor_task, join_task, stop_task, return_exceptions=True)
-                writer_shutdown = asyncio.create_task(finish_writer(writer_task, writer_queue))
-                try:
-                    await asyncio.shield(writer_shutdown)
-                except asyncio.CancelledError:
-                    if not writer_shutdown.cancelled():
-                        # Cancellation of the supervisor must not interrupt an append.
-                        await asyncio.gather(writer_shutdown, return_exceptions=True)
-                        raise
-                    logger.error("Writer was cancelled unexpectedly")
-                    fatal_event.set()
-                except Exception:
-                    logger.exception("Writer failed during shutdown")
-                    fatal_event.set()
-                finally:
-                    # Resolve any abandoned requests after a writer failure.
-                    while not writer_queue.empty():
-                        pending = writer_queue.get_nowait()
-                        if pending is not None and not pending.done.done():
-                            pending.done.cancel()
-                        writer_queue.task_done()
+                async def shutdown_tasks() -> None:
+                    # Stop all producers before the FIFO sentinel drains accepted writes.
+                    for task in (*workers, monitor_task, join_task, stop_task):
+                        task.cancel()
+                    await asyncio.gather(*workers, monitor_task, join_task, stop_task, return_exceptions=True)
+                    try:
+                        await finish_writer(writer_task, writer_queue)
+                    except asyncio.CancelledError:
+                        logger.error("Writer was cancelled unexpectedly")
+                        fatal_event.set()
+                    except Exception:
+                        logger.exception("Writer failed during shutdown")
+                        fatal_event.set()
+                    finally:
+                        # Resolve abandoned requests after a writer failure.
+                        while not writer_queue.empty():
+                            pending = writer_queue.get_nowait()
+                            if pending is not None and not pending.done.done():
+                                pending.done.cancel()
+                            writer_queue.task_done()
+
+                # Repeated cancellation must not release the database/file locks
+                # while the writer or a producer is still using them.
+                await await_protected(asyncio.create_task(shutdown_tasks(), name="shutdown"))
 
         # Make the DB immediately restart-clean even after Ctrl+C/fatal cancellation.
         requeued = store.recover()
